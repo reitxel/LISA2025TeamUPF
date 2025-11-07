@@ -74,49 +74,82 @@ MODEL_SAVE_PATH = join(args.work_dir, args.task_name)
 os.makedirs(MODEL_SAVE_PATH, exist_ok=True)
 
 
-
 class LoRALinear(nn.Module):
-    def __init__(self, in_features, out_features, rank=4, alpha=1.0):
+    def __init__(self, original_linear, rank=4, alpha=1.0):
         super().__init__()
-        self.linear = nn.Linear(in_features, out_features)
-        self.lora_down = nn.Linear(in_features, rank, bias=False)
-        self.lora_up = nn.Linear(rank, out_features, bias=False)
+        
+        in_features = original_linear.in_features
+        out_features = original_linear.out_features
+        device = original_linear.weight.device
+        dtype = original_linear.weight.dtype
+        
+        # Store frozen original weights (no copy, just reference)
+        self.weight = original_linear.weight
+        self.bias = original_linear.bias
+        
+        # Create trainable low-rank matrices
+        self.lora_down = nn.Parameter(
+            torch.zeros(rank, in_features, dtype=dtype, device=device)
+        )
+        self.lora_up = nn.Parameter(
+            torch.zeros(out_features, rank, dtype=dtype, device=device)
+        )
         self.scaling = alpha / rank
-
-        # Freeze pretrained weights
-        for param in self.linear.parameters():
-            param.requires_grad = False
-
+        
+        # Initialize
+        nn.init.kaiming_uniform_(self.lora_down, a=np.sqrt(5))
+        nn.init.zeros_(self.lora_up)
+    
     def forward(self, x):
-        return self.linear(x) + self.scaling * self.lora_up(self.lora_down(x))
-
-class LoRA_qkv(nn.Module):
-    def __init__(self, qkv_layer, rank=4, alpha=1.0):
-        super().__init__()
-        assert isinstance(qkv_layer, nn.Linear)
-        in_features = qkv_layer.in_features
-        out_features = qkv_layer.out_features
-        self.lora = LoRALinear(in_features, out_features, rank=rank, alpha=alpha)
-
-    def forward(self, x):
-        return self.lora(x)
+        # Original output
+        result = F.linear(x, self.weight, self.bias)
+        
+        # LoRA adaptation
+        lora_output = F.linear(F.linear(x, self.lora_down), self.lora_up)
+        
+        return result + self.scaling * lora_output
 
 
 class LoRA_image_encoder(nn.Module):
     def __init__(self, image_encoder, rank=4, alpha=1.0):
         super().__init__()
         self.image_encoder = image_encoder
-
+        
+        # Replace qkv layers with LoRA versions
+        num_blocks_replaced = 0
         for i, blk in enumerate(self.image_encoder.blocks):
-            if hasattr(blk, 'attn') and hasattr(blk.attn, 'qkv') and isinstance(blk.attn.qkv, nn.Linear):
-                print(f"[LoRA] Replacing attn.qkv in block {i}")
-                blk.attn.qkv = LoRA_qkv(blk.attn.qkv, rank=rank, alpha=alpha)
+            if hasattr(blk, 'attn') and hasattr(blk.attn, 'qkv'):
+                if isinstance(blk.attn.qkv, nn.Linear):
+                    print(f"[LoRA] ✅ Replacing attn.qkv in block {i}")
+                    blk.attn.qkv = LoRALinear(blk.attn.qkv, rank=rank, alpha=alpha)
+                    num_blocks_replaced += 1
+        
+        if num_blocks_replaced == 0:
+            print("[LoRA] ⚠️  WARNING: No blocks were replaced!")
+        else:
+            print(f"[LoRA] 🎯 Successfully replaced {num_blocks_replaced} attention blocks")
+        
+        # Freeze all parameters except LoRA
+        self._freeze_non_lora_params()
+    
+    def _freeze_non_lora_params(self):
+        num_frozen = 0
+        num_trainable = 0
+        
+        for name, param in self.image_encoder.named_parameters():
+            if 'lora_down' in name or 'lora_up' in name:
+                param.requires_grad = True
+                num_trainable += param.numel()
             else:
-                print(f"[LoRA] Warning: cannot replace attn.qkv in block {i}")
-
+                param.requires_grad = False
+                num_frozen += param.numel()
+        
+        print(f"[LoRA] ❄️  Frozen parameters: {num_frozen:,}")
+        print(f"[LoRA] 🔥 Trainable LoRA parameters: {num_trainable:,}")
+        print(f"[LoRA] 📊 Trainable ratio: {num_trainable/(num_frozen+num_trainable)*100:.2f}%")
+    
     def forward(self, x):
         return self.image_encoder(x)
-
 
 
 MODEL_SAVE_PATH = join(args.work_dir, args.task_name)
